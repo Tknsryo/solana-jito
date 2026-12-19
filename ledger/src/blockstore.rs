@@ -376,10 +376,88 @@ impl SwitchBlockLock {
     }
 }
 
+const HOT_DATA_SHRED_CACHE_MAX_SLOTS: usize = 32;
+
+/// In-memory sliding-window cache of recently inserted `BlockLocation::Original` data shreds.
+/// Allows online replay (`get_slot_data_in_block`) to bypass RocksDB reads completely for hot slots.
+pub(crate) struct HotDataShredCache {
+    enabled: AtomicBool,
+    slots: RwLock<BTreeMap<Slot, HashMap<u64, Arc<[u8]>>>>,
+}
+
+impl Default for HotDataShredCache {
+    fn default() -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            slots: RwLock::new(BTreeMap::new()),
+        }
+    }
+}
+
+impl HotDataShredCache {
+    fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Relaxed);
+        if !enabled {
+            self.slots.write().unwrap().clear();
+        }
+    }
+
+    fn insert(&self, slot: Slot, index: u64, shred: &[u8]) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut slots = self.slots.write().unwrap();
+        slots.entry(slot).or_default().insert(index, Arc::from(shred));
+        while slots.len() > HOT_DATA_SHRED_CACHE_MAX_SLOTS {
+            let _ = slots.pop_first();
+        }
+    }
+
+    fn get(&self, slot: Slot, index: u64) -> Option<Vec<u8>> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let slots = self.slots.read().unwrap();
+        slots
+            .get(&slot)
+            .and_then(|slot_map| slot_map.get(&index))
+            .map(|bytes| bytes.to_vec())
+    }
+
+    fn get_range(&self, slot: Slot, start: u64, end: u64) -> Option<Vec<Arc<[u8]>>> {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return None;
+        }
+        let slots = self.slots.read().unwrap();
+        let slot_map = slots.get(&slot)?;
+        let len = usize::try_from(end.saturating_sub(start)).ok()?;
+        let mut out = Vec::with_capacity(len);
+        for index in start..end {
+            out.push(Arc::clone(slot_map.get(&index)?));
+        }
+        Some(out)
+    }
+
+    pub(crate) fn invalidate_range(&self, from_slot: Slot, to_slot: Slot) {
+        if !self.enabled.load(Ordering::Relaxed) {
+            return;
+        }
+        let mut slots = self.slots.write().unwrap();
+        let keys_to_remove: Vec<Slot> = slots
+            .range(from_slot..=to_slot)
+            .map(|(&slot, _)| slot)
+            .collect();
+        for slot in keys_to_remove {
+            slots.remove(&slot);
+        }
+    }
+}
+
 // ledger window
 pub struct Blockstore {
     ledger_path: PathBuf,
     db: Arc<Rocks>,
+    pub(crate) hot_data_shred_cache: HotDataShredCache,
 
     // Shred insertion column families
     data_shred_cf: LedgerColumn<cf::ShredData>,
@@ -829,6 +907,7 @@ impl Blockstore {
             lowest_cleanup_slot: RwLock::<Slot>::default(),
             manual_purge_request_sender: Mutex::default(),
             slots_stats: SlotsStats::default(),
+            hot_data_shred_cache: HotDataShredCache::default(),
         };
 
         Ok(blockstore)
@@ -3738,6 +3817,9 @@ impl Blockstore {
     }
 
     pub fn get_data_shred(&self, slot: Slot, index: u64) -> Result<Option<Vec<u8>>> {
+        if let Some(shred) = self.hot_data_shred_cache.get(slot, index) {
+            return Ok(Some(shred));
+        }
         self.data_shred_cf.get_bytes((slot, index))
     }
 
@@ -3952,6 +4034,7 @@ impl Blockstore {
             BlockLocation::Original => {
                 self.data_shred_cf
                     .put_bytes_in_batch(write_batch, (slot, index), shred);
+                self.hot_data_shred_cache.insert(slot, index, shred);
             }
             BlockLocation::Alternate { block_id } => {
                 self.alt_data_shred_cf.put_bytes_in_batch(
@@ -5286,6 +5369,29 @@ impl Blockstore {
         else {
             return Ok(vec![]);
         };
+        if let Some(cached_shreds) =
+            self.hot_data_shred_cache
+                .get_range(slot, u64::from(start), u64::from(end))
+        {
+            let mut offset = 0usize;
+            return completed_ranges
+                .iter()
+                .map(|Range { start, end }| end.saturating_sub(*start) as usize)
+                .map(|num_shreds| {
+                    let next_offset = offset.saturating_add(num_shreds);
+                    let slice = &cached_shreds[offset..next_offset];
+                    offset = next_offset;
+                    Shredder::deshred(slice.iter().map(AsRef::as_ref))
+                        .map_err(|e| {
+                            BlockstoreError::InvalidShredData(format!(
+                                "could not reconstruct data buffer from shreds: {e}"
+                            ))
+                        })
+                        .and_then(&mut deserialize)
+                })
+                .flatten_ok()
+                .collect();
+        }
         let indices = u64::from(start)..u64::from(end);
         let keys = indices.clone().map(|index| (slot, index));
         let keys = self.data_shred_cf.multi_get_keys(keys);
@@ -6365,6 +6471,14 @@ impl Blockstore {
 
     pub fn get_write_batch(&self) -> WriteBatch {
         self.db.batch()
+    }
+
+    pub fn set_disable_wal(&self, disable_wal: bool) {
+        self.db.set_disable_wal(disable_wal);
+    }
+
+    pub fn set_hot_data_shred_cache_enabled(&self, enabled: bool) {
+        self.hot_data_shred_cache.set_enabled(enabled);
     }
 
     pub fn write_batch<B: AsMut<WriteBatch>>(&self, write_batch: B) -> Result<()> {

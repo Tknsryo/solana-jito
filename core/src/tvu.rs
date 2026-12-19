@@ -155,6 +155,7 @@ pub struct TvuConfig {
     pub turbine_xdp_sender: Option<TurbineXdpSender>,
     pub repair_xdp_sender: Option<PinnedXdpSender>,
     pub(crate) replay_arena: Option<Arena>,
+    pub disable_retransmit: bool,
 }
 
 impl Default for TvuConfig {
@@ -172,6 +173,7 @@ impl Default for TvuConfig {
             turbine_xdp_sender: None,
             repair_xdp_sender: None,
             replay_arena: None,
+            disable_retransmit: false,
         }
     }
 }
@@ -420,6 +422,7 @@ impl Tvu {
             shred_receiver_addresses,
             bam_shred_receiver_addresses,
             multicast_root_receiver_address,
+            tvu_config.disable_retransmit,
         );
 
         let shred_sigverify = solana_turbine::sigverify_shreds::spawn_shred_sigverify(
@@ -439,6 +442,7 @@ impl Tvu {
                 }
             }),
             tvu_config.shred_sigverify_threads,
+            tvu_config.disable_retransmit,
         );
 
         let (ancestor_duplicate_slots_sender, ancestor_duplicate_slots_receiver) = unbounded();

@@ -145,6 +145,7 @@ struct WorkerContext {
     shredstream_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
     multicast_root_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
     stats_sender: Sender<BatchStats>,
+    disable_retransmit: bool,
 }
 
 impl RetransmitStats {
@@ -365,6 +366,41 @@ fn retransmit_batch(mut shreds: ShredBatch, worker_index: usize, context: &Worke
         .iter()
         .filter_map(|shred| shred::layout::get_slot(shred))
         .collect();
+
+    if context.disable_retransmit {
+        for slot in shred_slots {
+            context
+                .max_slots
+                .retransmit
+                .fetch_max(slot, Ordering::Relaxed);
+        }
+        for shred in shreds.drain(..) {
+            let Some(key) = shred::layout::get_shred_id(shred.as_ref()) else {
+                continue;
+            };
+            if key.slot() < root_bank.slot()
+                || context
+                    .shred_deduper
+                    .dedup(key, shred.as_ref(), MAX_DUPLICATE_COUNT)
+            {
+                stats.num_shreds_skipped += 1;
+                continue;
+            }
+            let last_shred_in_slot = shred::wire::get_flags(shred.as_ref())
+                .map(|flags| flags.contains(ShredFlags::LAST_SHRED_IN_SLOT))
+                .unwrap_or_default();
+            stats.record_slot_stats(RetransmitShredOutput {
+                shred: key,
+                last_shred_in_slot,
+                root_distance: 0,
+                num_nodes: 0,
+            });
+        }
+        total_timer.stop();
+        stats.total_time = total_timer.as_us();
+        let _ = context.stats_sender.try_send(stats);
+        return;
+    }
     let shred_receiver_addresses = context.shred_receiver_addresses.load_full();
     let bam_shred_receiver_addresses = context.bam_shred_receiver_addresses.load_full();
     let shredstream_receiver_address = **context.shredstream_receiver_address.load();
@@ -647,6 +683,7 @@ impl RetransmitStage {
         shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
         bam_shred_receiver_addresses: Arc<ArcSwap<ShredReceiverAddresses>>,
         multicast_root_receiver_address: Arc<ArcSwap<Option<SocketAddr>>>,
+        disable_retransmit: bool,
     ) -> (RetransmitSender, Self) {
         let (sharable_banks, migration_status) = {
             let bank_forks = bank_forks.read().unwrap();
@@ -659,11 +696,15 @@ impl RetransmitStage {
         let mut rng = rand::rng();
         let shred_deduper = Arc::new(ShredDeduper::new(&mut rng, DEDUPER_NUM_BITS));
 
-        let num_workers = NonZeroUsize::new(retransmit_sockets.len())
-            .expect("retransmit requires at least one socket");
+        let num_workers = if disable_retransmit {
+            NonZeroUsize::new(1).expect("1 is non-zero")
+        } else {
+            NonZeroUsize::new(retransmit_sockets.len())
+                .expect("retransmit requires at least one socket")
+        };
         let (stats_sender, stats_receiver) =
             crossbeam_channel::bounded(STATS_BATCHES_PER_WORKER * num_workers.get());
-        let is_xdp = xdp_sender.is_some();
+        let is_xdp = !disable_retransmit && xdp_sender.is_some();
         let external_sender_socket = {
             let socket =
                 bind_to_unspecified().expect("bind retransmit external_sender_socket 0.0.0.0:0");
@@ -687,6 +728,7 @@ impl RetransmitStage {
             shredstream_receiver_address,
             multicast_root_receiver_address,
             stats_sender,
+            disable_retransmit,
         });
 
         // Match workers to retransmit sockets to preserve socket affinity.

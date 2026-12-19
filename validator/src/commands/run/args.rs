@@ -209,6 +209,17 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help("Launch validator without voting"),
     )
     .arg(
+        Arg::with_name("replay_only")
+            .long("replay-only")
+            .takes_value(false)
+            .help(
+                "Optimize validator as a pure local replay + RPC/Geyser engine: disables Turbine \
+                 retransmit network sends, TPU/Banking/Jito block production, BroadcastStage, \
+                 ServeRepair responses, PoH busy hashing, and Allnodes telemetry/QoS. Implies \
+                 --no-voting",
+            ),
+    )
+    .arg(
         Arg::with_name("restricted_repair_only_mode")
             .long("restricted-repair-only-mode")
             .takes_value(false)

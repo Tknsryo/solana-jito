@@ -115,8 +115,12 @@ pub(crate) const TPU_VOTE_CHANNEL_SIZE: usize = 4_000;
 const TPU_FORWARD_CHANNEL_SIZE: usize = 50_000;
 
 pub struct Tpu {
-    fetch_stage: FetchStage,
     cluster_info_vote_listener: ClusterInfoVoteListener,
+    full: Option<FullTpu>,
+}
+
+struct FullTpu {
+    fetch_stage: FetchStage,
     sigverify_stage: SigVerifyStage,
     banking_stage: BankingStageHandle,
     forwarding_stage: JoinHandle<()>,
@@ -135,6 +139,36 @@ pub struct Tpu {
 }
 
 impl Tpu {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_vote_listener_only(
+        exit: Arc<AtomicBool>,
+        vote_tracker: Arc<VoteTracker>,
+        bank_forks: Arc<RwLock<BankForks>>,
+        subscriptions: Option<Arc<RpcSubscriptions>>,
+        verified_voter_slots_sender: EvictingSender<VerifiedVotorSlotsMessage>,
+        gossip_verified_vote_hash_sender: GossipVerifiedVoteHashSender,
+        replay_vote_receiver: ReplayVoteReceiver,
+        blockstore: Arc<Blockstore>,
+        bank_notification_sender: Option<BankNotificationSenderConfig>,
+        duplicate_confirmed_slot_sender: DuplicateConfirmedSlotsSender,
+    ) -> Self {
+        let cluster_info_vote_listener = ClusterInfoVoteListener::new(
+            exit,
+            vote_tracker,
+            bank_forks,
+            subscriptions,
+            verified_voter_slots_sender,
+            gossip_verified_vote_hash_sender,
+            replay_vote_receiver,
+            blockstore,
+            bank_notification_sender,
+            duplicate_confirmed_slot_sender,
+        );
+        Self {
+            cluster_info_vote_listener,
+            full: None,
+        }
+    }
     #[allow(clippy::too_many_arguments)]
     pub fn new_with_client(
         cluster_info: &Arc<ClusterInfo>,
@@ -551,52 +585,59 @@ impl Tpu {
         key_notifiers.add(KeyUpdaterType::Forward, client_updater);
 
         Self {
-            fetch_stage,
             cluster_info_vote_listener,
-            sigverify_stage,
-            banking_stage,
-            forwarding_stage,
-            broadcast_stage,
-            tpu_quic_t,
-            tpu_forwards_quic_t,
-            tpu_entry_notifier,
-            staked_nodes_updater_service,
-            tpu_vote_quic_t,
-            block_engine_stage,
-            relayer_stage,
-            fetch_stage_manager,
-            bundle_stage,
-            bundle_sigverify_stage,
-            bam_manager,
+            full: Some(FullTpu {
+                fetch_stage,
+                sigverify_stage,
+                banking_stage,
+                forwarding_stage,
+                broadcast_stage,
+                tpu_quic_t,
+                tpu_forwards_quic_t,
+                tpu_entry_notifier,
+                staked_nodes_updater_service,
+                tpu_vote_quic_t,
+                block_engine_stage,
+                relayer_stage,
+                fetch_stage_manager,
+                bundle_stage,
+                bundle_sigverify_stage,
+                bam_manager,
+            }),
         }
     }
 
     pub fn join(self) -> thread::Result<()> {
-        let results = vec![
-            self.fetch_stage.join(),
-            self.cluster_info_vote_listener.join(),
-            self.sigverify_stage.join(),
-            self.banking_stage.join(),
-            self.forwarding_stage.join(),
-            self.staked_nodes_updater_service.join(),
-            self.tpu_quic_t.join(),
-            self.tpu_forwards_quic_t.join(),
-            self.tpu_vote_quic_t.join(),
-            self.bundle_stage.join(),
-            self.bundle_sigverify_stage.join(),
-            self.relayer_stage.join(),
-            self.block_engine_stage.join(),
-            self.fetch_stage_manager.join(),
-            self.bam_manager.map_or(Ok(()), BamManager::join),
-        ];
-        let broadcast_result = self.broadcast_stage.join();
-        for result in results {
-            result?;
+        let vote_listener_result = self.cluster_info_vote_listener.join();
+        if let Some(full) = self.full {
+            let results = vec![
+                full.fetch_stage.join(),
+                vote_listener_result,
+                full.sigverify_stage.join(),
+                full.banking_stage.join(),
+                full.forwarding_stage.join(),
+                full.staked_nodes_updater_service.join(),
+                full.tpu_quic_t.join(),
+                full.tpu_forwards_quic_t.join(),
+                full.tpu_vote_quic_t.join(),
+                full.bundle_stage.join(),
+                full.bundle_sigverify_stage.join(),
+                full.relayer_stage.join(),
+                full.block_engine_stage.join(),
+                full.fetch_stage_manager.join(),
+                full.bam_manager.map_or(Ok(()), BamManager::join),
+            ];
+            let broadcast_result = full.broadcast_stage.join();
+            for result in results {
+                result?;
+            }
+            if let Some(tpu_entry_notifier) = full.tpu_entry_notifier {
+                tpu_entry_notifier.join()?;
+            }
+            broadcast_result?;
+        } else {
+            vote_listener_result?;
         }
-        if let Some(tpu_entry_notifier) = self.tpu_entry_notifier {
-            tpu_entry_notifier.join()?;
-        }
-        broadcast_result?;
         Ok(())
     }
 }

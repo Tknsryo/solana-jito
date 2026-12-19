@@ -341,6 +341,7 @@ pub struct ValidatorConfig {
     pub expected_bank_hash: Option<Hash>,
     pub expected_shred_version: Option<u16>,
     pub voting_disabled: bool,
+    pub replay_only: bool,
     pub account_paths: Vec<PathBuf>,
     pub rpc_config: JsonRpcConfig,
     /// Specifies which plugins to start up with
@@ -442,6 +443,7 @@ impl ValidatorConfig {
             expected_bank_hash: None,
             expected_shred_version: None,
             voting_disabled: false,
+            replay_only: false,
             blockstore_cleanup_strategy: BlockstoreCleanupStrategy::None,
             blockstore_options: BlockstoreOptions::default_for_tests(),
             account_paths: Vec::new(),
@@ -739,7 +741,7 @@ pub struct Validator {
     sample_performance_service: Option<SamplePerformanceService>,
     stats_reporter_service: StatsReporterService,
     gossip_service: GossipService,
-    serve_repair_service: ServeRepairService,
+    serve_repair_service: Option<ServeRepairService>,
     completed_data_sets_service: Option<CompletedDataSetsService>,
     snapshot_packager_service: SnapshotPackagerService,
     poh_recorder: Arc<RwLock<PohRecorder>>,
@@ -864,7 +866,19 @@ impl Validator {
         info!("identity pubkey: {id}");
         info!("vote account pubkey: {vote_account}");
 
-        let qos_sampler = allnodes_qos::init(allnodes_client::qos_targets());
+        if config.replay_only {
+            info!(
+                "Running in --replay-only mode: Turbine retransmit sends, TPU/Banking/Jito block \
+                 production, BroadcastStage, ServeRepair responses, PoH busy hashing, and \
+                 Allnodes telemetry/QoS are disabled"
+            );
+        }
+
+        let qos_sampler = if config.replay_only {
+            None
+        } else {
+            allnodes_qos::init(allnodes_client::qos_targets())
+        };
 
         if !config.no_os_network_stats_reporting {
             verify_net_stats_access().map_err(|e| {
@@ -1107,7 +1121,7 @@ impl Validator {
             )
         });
 
-        {
+        if !config.replay_only {
             let cluster_info = Arc::clone(&cluster_info);
             let bank_forks = Arc::clone(&bank_forks);
             allnodes_client::run_heartbeat_sender(
@@ -1171,7 +1185,7 @@ impl Validator {
         };
 
         let leader_schedule_cache = Arc::new(leader_schedule_cache);
-        {
+        if !config.replay_only {
             let leader_schedule_cache = leader_schedule_cache.clone();
             allnodes_client::install_observers(
                 config.votor_peer_overrides.clone(),
@@ -1675,12 +1689,21 @@ impl Validator {
         // are too slow, so in practice this channel should never be full.
         let (leader_window_info_sender, leader_window_info_receiver) = bounded(7);
 
+        let mut poh_config = genesis_config.poh_config.clone();
+        if config.replay_only {
+            poh_config.hashes_per_tick = None;
+            poh_config.target_tick_count = None;
+        }
         let poh_service = PohService::new(
             poh_recorder.clone(),
-            &genesis_config.poh_config,
+            &poh_config,
             exit.clone(),
             bank_forks.read().unwrap().root_bank().ticks_per_slot(),
-            config.poh_pinned_cpu_core,
+            if config.replay_only {
+                None
+            } else {
+                config.poh_pinned_cpu_core
+            },
             config.poh_hashes_per_batch,
             record_receiver,
             poh_service_message_receiver,
@@ -1726,6 +1749,10 @@ impl Validator {
         let (block_creation_loop, reward_aggregates_sender) =
             BlockCreationLoop::new(block_creation_loop_config);
 
+        if config.replay_only {
+            blockstore.set_disable_wal(true);
+            blockstore.set_hot_data_shred_cache_enabled(true);
+        }
         assert_eq!(
             blockstore.get_new_shred_signals_len(),
             1,
@@ -1743,13 +1770,15 @@ impl Validator {
         let (gossip_verified_vote_hash_sender, gossip_verified_vote_hash_receiver) = unbounded();
         let (duplicate_confirmed_slot_sender, duplicate_confirmed_slots_receiver) = unbounded();
 
-        let serve_repair_service = ServeRepairService::new(
-            serve_repair,
-            node.sockets.serve_repair,
-            socket_addr_space,
-            stats_reporter_sender,
-            exit.clone(),
-        );
+        let serve_repair_service = (!config.replay_only).then(|| {
+            ServeRepairService::new(
+                serve_repair,
+                node.sockets.serve_repair,
+                socket_addr_space,
+                stats_reporter_sender,
+                exit.clone(),
+            )
+        });
 
         let (tower, vote_history) = process_blockstore.process().map_err(|e| {
             ValidatorError::Other(format!(
@@ -1828,6 +1857,7 @@ impl Validator {
                 turbine_xdp_sender: turbine_xdp_sender.clone(),
                 repair_xdp_sender,
                 replay_arena,
+                disable_retransmit: config.replay_only,
             },
             &max_slots,
             block_metadata_notifier,
@@ -1864,90 +1894,105 @@ impl Validator {
         )
         .map_err(ValidatorError::Other)?;
 
-        let tpu_forwarding_client_config = {
-            let runtime_handle = tpu_client_next_runtime
-                .as_ref()
-                .map(TokioRuntime::handle)
-                .unwrap_or_else(|| current_runtime_handle.as_ref().unwrap());
-            ForwardingClientConfig {
-                stake_identity: Arc::as_ref(&identity_keypair),
-                tpu_client_sockets: tpu_transactions_forwards_client_sockets.take().unwrap(),
-                runtime_handle: runtime_handle.clone(),
-                cancel: cancel.clone(),
-                node_multihoming: node_multihoming.clone(),
-            }
-        };
         let (banking_control_sender, banking_control_receiver) = mpsc::channel(1);
-        let tpu = Tpu::new_with_client(
-            &cluster_info,
-            &poh_recorder,
-            transaction_recorder,
-            entry_receiver,
-            retransmit_slots_receiver,
-            TpuSockets {
-                vote: node.sockets.tpu_vote,
-                broadcast: node.sockets.broadcast,
-                transactions_quic: node.sockets.tpu_quic,
-                transactions_forwards_quic: node.sockets.tpu_forwards_quic,
-                vote_quic: node.sockets.tpu_vote_quic,
-                vote_forwarding_client: node.sockets.tpu_vote_forwarding_client,
-            },
-            rpc_subscriptions,
-            transaction_status_sender,
-            entry_notification_sender,
-            blockstore.clone(),
-            &config.broadcast_stage_type,
-            leader_schedule_cache.clone(),
-            turbine_xdp_sender,
-            tpu_xdp_sender,
-            exit.clone(),
-            node.info.shred_version(),
-            vote_tracker,
-            bank_forks.clone(),
-            alpenglow_slot_clock,
-            verified_vote_sender,
-            gossip_verified_vote_hash_sender,
-            replay_vote_receiver,
-            replay_vote_sender,
-            bank_notification_sender,
-            duplicate_confirmed_slot_sender,
-            tpu_forwarding_client_config,
-            &identity_keypair,
-            config.runtime_config.log_messages_bytes_limit,
-            &staked_nodes,
-            config.staked_nodes_overrides.clone(),
-            banking_channels,
-            tpu_quic_server_config,
-            tpu_fwd_quic_server_config,
-            vote_quic_server_config,
-            prioritization_fee_cache,
-            tpu_sigverify_threads,
-            config.block_production_method.clone(),
-            config.block_production_num_workers,
-            config.block_production_scheduler_config.clone(),
-            execution_arenas,
-            config.filter_keys.clone(),
-            config.enable_block_production_forwarding,
-            config.generator_config.clone(),
-            key_notifiers.clone(),
-            banking_control_receiver,
-            config.enable_scheduler_bindings.then(|| {
-                (
-                    ledger_path.join("scheduler_bindings.ipc"),
-                    banking_control_sender.clone(),
-                )
-            }),
-            cancel,
-            votor_event_sender.clone(),
-            config.block_engine_config.clone(),
-            config.relayer_config.clone(),
-            config.tip_manager_config.clone(),
-            shredstream_receiver_address,
-            config.shred_receiver_addresses.clone(),
-            bam_shred_receiver_addresses,
-            config.multicast_receiver_address.clone(),
-            config.bam_url.clone(),
-        );
+        let tpu = if config.replay_only {
+            Tpu::new_vote_listener_only(
+                exit.clone(),
+                vote_tracker,
+                bank_forks.clone(),
+                rpc_subscriptions,
+                verified_vote_sender,
+                gossip_verified_vote_hash_sender,
+                replay_vote_receiver,
+                blockstore.clone(),
+                bank_notification_sender,
+                duplicate_confirmed_slot_sender,
+            )
+        } else {
+            let tpu_forwarding_client_config = {
+                let runtime_handle = tpu_client_next_runtime
+                    .as_ref()
+                    .map(TokioRuntime::handle)
+                    .unwrap_or_else(|| current_runtime_handle.as_ref().unwrap());
+                ForwardingClientConfig {
+                    stake_identity: Arc::as_ref(&identity_keypair),
+                    tpu_client_sockets: tpu_transactions_forwards_client_sockets.take().unwrap(),
+                    runtime_handle: runtime_handle.clone(),
+                    cancel: cancel.clone(),
+                    node_multihoming: node_multihoming.clone(),
+                }
+            };
+            Tpu::new_with_client(
+                &cluster_info,
+                &poh_recorder,
+                transaction_recorder,
+                entry_receiver,
+                retransmit_slots_receiver,
+                TpuSockets {
+                    vote: node.sockets.tpu_vote,
+                    broadcast: node.sockets.broadcast,
+                    transactions_quic: node.sockets.tpu_quic,
+                    transactions_forwards_quic: node.sockets.tpu_forwards_quic,
+                    vote_quic: node.sockets.tpu_vote_quic,
+                    vote_forwarding_client: node.sockets.tpu_vote_forwarding_client,
+                },
+                rpc_subscriptions,
+                transaction_status_sender,
+                entry_notification_sender,
+                blockstore.clone(),
+                &config.broadcast_stage_type,
+                leader_schedule_cache.clone(),
+                turbine_xdp_sender,
+                tpu_xdp_sender,
+                exit.clone(),
+                node.info.shred_version(),
+                vote_tracker,
+                bank_forks.clone(),
+                alpenglow_slot_clock,
+                verified_vote_sender,
+                gossip_verified_vote_hash_sender,
+                replay_vote_receiver,
+                replay_vote_sender,
+                bank_notification_sender,
+                duplicate_confirmed_slot_sender,
+                tpu_forwarding_client_config,
+                &identity_keypair,
+                config.runtime_config.log_messages_bytes_limit,
+                &staked_nodes,
+                config.staked_nodes_overrides.clone(),
+                banking_channels,
+                tpu_quic_server_config,
+                tpu_fwd_quic_server_config,
+                vote_quic_server_config,
+                prioritization_fee_cache,
+                tpu_sigverify_threads,
+                config.block_production_method.clone(),
+                config.block_production_num_workers,
+                config.block_production_scheduler_config.clone(),
+                execution_arenas,
+                config.filter_keys.clone(),
+                config.enable_block_production_forwarding,
+                config.generator_config.clone(),
+                key_notifiers.clone(),
+                banking_control_receiver,
+                config.enable_scheduler_bindings.then(|| {
+                    (
+                        ledger_path.join("scheduler_bindings.ipc"),
+                        banking_control_sender.clone(),
+                    )
+                }),
+                cancel,
+                votor_event_sender.clone(),
+                config.block_engine_config.clone(),
+                config.relayer_config.clone(),
+                config.tip_manager_config.clone(),
+                shredstream_receiver_address,
+                config.shred_receiver_addresses.clone(),
+                bam_shred_receiver_addresses,
+                config.multicast_receiver_address.clone(),
+                config.bam_url.clone(),
+            )
+        };
 
         datapoint_info!(
             "validator-new",
@@ -1987,7 +2032,8 @@ impl Validator {
             shred_retransmit_receiver_addresses: config.shred_retransmit_receiver_addresses.clone(),
         });
 
-        let multicast_shred_check_services = (!config.disable_multicast_shred_check)
+        let multicast_shred_check_services =
+            (!config.disable_multicast_shred_check && !config.replay_only)
             .then(|| multicast_shred_addresses_for_cluster(genesis_config.cluster_type))
             .flatten()
             .map(|(leader_addr, root_addr)| {
@@ -2189,9 +2235,11 @@ impl Validator {
             .expect("snapshot_packager_service");
 
         self.gossip_service.join().expect("gossip_service");
-        self.serve_repair_service
-            .join()
-            .expect("serve_repair_service");
+        if let Some(serve_repair_service) = self.serve_repair_service {
+            serve_repair_service
+                .join()
+                .expect("serve_repair_service");
+        }
         self.stats_reporter_service
             .join()
             .expect("stats_reporter_service");

@@ -36,7 +36,7 @@ use {
         path::{Path, PathBuf},
         sync::{
             Arc,
-            atomic::{AtomicU64, Ordering},
+            atomic::{AtomicBool, AtomicU64, Ordering},
         },
         thread,
     },
@@ -97,6 +97,7 @@ pub(crate) struct Rocks {
     oldest_slot: OldestSlot,
     column_options: Arc<LedgerColumnOptions>,
     write_batch_perf_status: PerfSamplingStatus,
+    disable_wal: AtomicBool,
 }
 
 impl Rocks {
@@ -152,6 +153,7 @@ impl Rocks {
             oldest_slot,
             column_options,
             write_batch_perf_status: PerfSamplingStatus::default(),
+            disable_wal: AtomicBool::new(false),
         };
 
         rocks.configure_compaction();
@@ -426,13 +428,23 @@ impl Rocks {
         }
     }
 
+    pub(crate) fn set_disable_wal(&self, disable_wal: bool) {
+        self.disable_wal.store(disable_wal, Ordering::Relaxed);
+    }
+
     pub(crate) fn write<B: AsMut<WriteBatch>>(&self, mut batch: B) -> Result<()> {
         let batch = batch.as_mut();
         let op_start_instant = maybe_enable_rocksdb_perf(
             self.column_options.rocks_perf_sample_interval,
             &self.write_batch_perf_status,
         );
-        let result = self.db.write(&mut batch.write_batch);
+        let result = if self.disable_wal.load(Ordering::Relaxed) {
+            let mut write_opts = rocksdb::WriteOptions::default();
+            write_opts.disable_wal(true);
+            self.db.write_opt(&mut batch.write_batch, &write_opts)
+        } else {
+            self.db.write(&mut batch.write_batch)
+        };
         if let Some(op_start_instant) = op_start_instant {
             report_rocksdb_write_perf(
                 PERF_METRIC_OP_NAME_WRITE_BATCH, // We use write_batch as cf_name for write batch.

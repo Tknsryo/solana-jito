@@ -179,10 +179,16 @@ pub fn execute(
         .ok()
         .or_else(|| get_cluster_shred_version(&entrypoint_addrs, bind_addresses.active()));
 
+    let replay_only = matches.is_present("replay_only");
+
     #[cfg(target_os = "linux")]
-    let poh_pinned_cpu_core = value_of(matches, "poh_pinned_cpu_core")
-        .or_else(|| value_of(matches, "experimental_poh_pinned_cpu_core"))
-        .or(poh_service::DEFAULT_PINNED_CPU_CORE);
+    let poh_pinned_cpu_core = if replay_only {
+        None
+    } else {
+        value_of(matches, "poh_pinned_cpu_core")
+            .or_else(|| value_of(matches, "experimental_poh_pinned_cpu_core"))
+            .or(poh_service::DEFAULT_PINNED_CPU_CORE)
+    };
 
     #[cfg(not(target_os = "linux"))]
     let poh_pinned_cpu_core = None;
@@ -387,13 +393,15 @@ pub fn execute(
     #[cfg(not(target_os = "linux"))]
     let (xdp_transmit_setup, xdp_network_config_report) = (None, None);
 
-    solana_core::allnodes::init(
-        &run_args.ledger_path,
-        identity_path.as_ref(),
-        &entrypoint_addrs,
-        expected_shred_version,
-        advertised_ip,
-    );
+    if !replay_only {
+        solana_core::allnodes::init(
+            &run_args.ledger_path,
+            identity_path.as_ref(),
+            &entrypoint_addrs,
+            expected_shred_version,
+            advertised_ip,
+        );
+    }
 
     solana_core::validator::report_target_features();
 
@@ -563,7 +571,8 @@ pub fn execute(
         );
     }
 
-    let voting_disabled = matches.is_present("no_voting") || restricted_repair_only_mode;
+    let voting_disabled =
+        matches.is_present("no_voting") || restricted_repair_only_mode || replay_only;
 
     let tip_manager_config = tip_manager_config_from_matches(matches, voting_disabled);
     let mut extra_bank_notification_senders = Vec::new();
@@ -643,6 +652,7 @@ pub fn execute(
         }),
         pubsub_config: run_args.pub_sub_config,
         voting_disabled,
+        replay_only,
         wait_for_supermajority: value_t!(matches, "wait_for_supermajority", Slot).ok(),
         known_validators: run_args.known_validators,
         repair_validators,
@@ -661,7 +671,7 @@ pub fn execute(
         contact_debug_interval,
         contact_save_interval: DEFAULT_CONTACT_SAVE_INTERVAL_MILLIS,
         send_transaction_service_config: run_args.send_transaction_service_config,
-        no_poh_speed_test: matches.is_present("no_poh_speed_test"),
+        no_poh_speed_test: matches.is_present("no_poh_speed_test") || replay_only,
         no_os_memory_stats_reporting: matches.is_present("no_os_memory_stats_reporting"),
         no_os_network_stats_reporting: matches.is_present("no_os_network_stats_reporting"),
         xdp_network_config_report,
