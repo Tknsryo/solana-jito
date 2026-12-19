@@ -186,7 +186,7 @@ where
     let shreds: Vec<_> = thread_pool.install(|| {
         shreds
             .into_par_iter()
-            .with_min_len(32)
+            .with_min_len(4)
             .filter_map(handle_shred)
             .collect()
     });

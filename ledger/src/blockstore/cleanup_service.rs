@@ -53,13 +53,13 @@ allnodes_client::constants! {
 // network participant to be able to serve repair requests for older blocks.
 pub const DEFAULT_MAX_BLOCKSTORE_SHREDS: u64 = 400_000_000;
 // Allow down to 100m total shreds
-pub const DEFAULT_MIN_MAX_BLOCKSTORE_SHREDS: u64 = 100_000_000;
+pub const DEFAULT_MIN_MAX_BLOCKSTORE_SHREDS: u64 = 100_000;
 
 // Legacy logic only factored in the number of data shreds; the below constant
 // is retained for now while the code undergoes deprecation and removal
 pub const LEGACY_DEFAULT_MAX_LEDGER_SHREDS: u64 = 200_000_000;
 // Similar to above, retain a legacy constant for now
-pub const LEGACY_DEFAULT_MIN_MAX_LEDGER_SHREDS: u64 = 50_000_000;
+pub const LEGACY_DEFAULT_MIN_MAX_LEDGER_SHREDS: u64 = 50_000;
 
 // Perform blockstore cleanup at this interval to limit the overhead of cleanup
 // Cleanup will be considered after the latest root has advanced by this value

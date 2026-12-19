@@ -257,6 +257,7 @@ pub fn spawn_shred_sigverify(
     verified_sender: Sender<Vec<(shred::Payload, /*is_repaired:*/ bool, BlockLocation)>>,
     repair_nonce_location_lookup: Arc<RepairNonceLocationLookup>,
     num_sigverify_threads: NonZeroUsize,
+    disable_retransmit: bool,
 ) -> JoinHandle<()> {
     let mut stats = ShredSigVerifyStats::new(Instant::now());
 
@@ -278,6 +279,9 @@ pub fn spawn_shred_sigverify(
     let run_shred_sigverify = move || {
         let mut rng = rand::rng();
         let mut shred_buffer = Vec::with_capacity(SIGVERIFY_SHRED_BATCH_SIZE.get());
+        // In disable_retransmit mode, only forward the first shred per slot to RetransmitStage
+        // so FirstShredReceived and max_slots.retransmit stay intact without cloning every shred.
+        let mut notified_retransmit_slots = [Slot::MAX; 256];
 
         loop {
             if deduper.maybe_reset(&mut rng, DEDUPER_FALSE_POSITIVE_RATE, DEDUPER_RESET_CYCLE) {
@@ -296,6 +300,8 @@ pub fn spawn_shred_sigverify(
                 repair_nonce_location_lookup.as_ref(),
                 &mut stats,
                 &mut shred_buffer,
+                disable_retransmit,
+                &mut notified_retransmit_slots,
             ) {
                 Ok(()) => (),
                 Err(ShredSigverifyError::RecvTimeout) => (),
@@ -313,6 +319,7 @@ pub fn spawn_shred_sigverify(
         .expect("failed to spawn shred sigverify coordinator thread")
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_shred_sigverify(
     workers: &ShredSigverifyWorkers,
     self_pubkey: &Pubkey,
@@ -322,6 +329,8 @@ fn run_shred_sigverify(
     repair_nonce_location_lookup: &RepairNonceLocationLookup,
     stats: &mut ShredSigVerifyStats,
     shred_buffer: &mut Vec<PacketBatch>,
+    disable_retransmit: bool,
+    notified_retransmit_slots: &mut [Slot; 256],
 ) -> Result<(), ShredSigverifyError> {
     const RECV_TIMEOUT: Duration = Duration::from_secs(1);
 
@@ -370,10 +379,21 @@ fn run_shred_sigverify(
         if let Some(location) = location {
             verified_shreds.push((shred, /* is_repaired */ true, location));
         } else {
-            retransmit_shreds.push(shred.clone());
+            if !disable_retransmit {
+                retransmit_shreds.push(shred.clone());
+            } else if let Some(slot) = shred::layout::get_slot(shred.as_ref()) {
+                let entry = &mut notified_retransmit_slots[(slot as usize) & 255];
+                if *entry != slot {
+                    *entry = slot;
+                    retransmit_shreds.push(shred.clone());
+                }
+            }
             verified_shreds.push((shred, /* is_repaired */ false, BlockLocation::Original));
         }
     }
+
+    // Prioritize forwarding verified shreds to WindowService before handing off to RetransmitStage.
+    verified_sender.send(verified_shreds)?;
 
     stats.num_retransmit_shreds += retransmit_shreds.len();
 
@@ -395,8 +415,6 @@ fn run_shred_sigverify(
             .max_retransmit_queue_len
             .max(retransmit_sender.queue_len());
     }
-
-    verified_sender.send(verified_shreds)?;
 
     stats.elapsed_micros += now.elapsed().as_micros() as u64;
     shred_buffer.clear();

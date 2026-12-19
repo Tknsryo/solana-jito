@@ -225,6 +225,8 @@ impl Blockstore {
         cleanup_chaining: bool,
         purge_stats: &mut PurgeStats,
     ) -> Result<()> {
+        self.hot_data_shred_cache
+            .invalidate_range(from_slot, to_slot);
         let mut write_batch = self.get_write_batch();
 
         let mut delete_range_timer = Measure::start("delete_range");
