@@ -344,6 +344,7 @@ pub struct ValidatorConfig {
     pub expected_shred_version: Option<u16>,
     pub voting_disabled: bool,
     pub replay_only: bool,
+    pub gossip_no_relay: bool,
     pub account_paths: Vec<PathBuf>,
     pub rpc_config: JsonRpcConfig,
     /// Specifies which plugins to start up with
@@ -444,6 +445,7 @@ impl ValidatorConfig {
             expected_shred_version: None,
             voting_disabled: false,
             replay_only: false,
+            gossip_no_relay: false,
             blockstore_cleanup_strategy: BlockstoreCleanupStrategy::None,
             blockstore_options: BlockstoreOptions::default_for_tests(),
             account_paths: Vec::new(),
@@ -1104,6 +1106,13 @@ impl Validator {
         cluster_info.set_entrypoints(cluster_entrypoints);
         cluster_info.restore_contact_info(ledger_path, config.contact_save_interval);
         cluster_info.set_bind_ip_addrs(node.bind_ip_addrs.clone());
+        if config.gossip_no_relay {
+            info!(
+                "Running with --gossip-no-relay: outgoing gossip PullResponses and foreign Push \
+                 relays are disabled"
+            );
+            cluster_info.set_gossip_no_relay(true);
+        }
         let cluster_info = Arc::new(cluster_info);
         cluster_info.set_migration_status(migration_status.clone());
         let node_multihoming = Arc::new(NodeMultihoming::from(&node));

@@ -217,6 +217,8 @@ pub struct ClusterInfo {
     sigverify_cache: SigVerifyCache,
     /// Alpenglow migration status
     migration_status: OnceLock<Arc<MigrationStatus>>,
+    /// When enabled, skips outgoing PullResponses and only pushes this node's own CRDS entries.
+    gossip_no_relay: AtomicBool,
 }
 
 impl ClusterInfo {
@@ -256,6 +258,7 @@ impl ClusterInfo {
             bind_ip_addrs: Arc::new(BindIpAddrs::default()),
             sigverify_cache: SigVerifyCache::new(),
             migration_status: OnceLock::new(),
+            gossip_no_relay: AtomicBool::new(false),
         };
         me.refresh_my_gossip_contact_info();
         me
@@ -328,6 +331,10 @@ impl ClusterInfo {
 
     pub fn set_entrypoints(&self, entrypoints: Vec<ContactInfo>) {
         *self.entrypoints.write() = entrypoints;
+    }
+
+    pub fn set_gossip_no_relay(&self, enabled: bool) {
+        self.gossip_no_relay.store(enabled, Ordering::Relaxed);
     }
 
     /// Pubkeys that should be preserved during CRDS trim.
@@ -1395,12 +1402,14 @@ impl ClusterInfo {
         stakes: &HashMap<Pubkey, u64>,
     ) -> impl Iterator<Item = (SocketAddr, Protocol)> + use<> {
         let self_id = self.id();
+        let no_relay = self.gossip_no_relay.load(Ordering::Relaxed);
         let (entries, push_messages, num_pushes) = {
             let _st = ScopedTimer::from(&self.stats.new_push_requests);
             self.flush_push_queue();
             self.gossip
                 .new_push_messages(&self_id, timestamp(), stakes, |value| {
-                    should_retain_crds_value(value, stakes, GossipFilterDirection::EgressPush)
+                    (!no_relay || value.pubkey() == self_id)
+                        && should_retain_crds_value(value, stakes, GossipFilterDirection::EgressPush)
                 })
         };
         self.stats
@@ -1779,6 +1788,9 @@ impl ClusterInfo {
             let now = Instant::now();
             self.check_pull_request(now, &mut rng, &mut packet_batch)
         });
+        if self.gossip_no_relay.load(Ordering::Relaxed) {
+            return packet_batch;
+        }
         let now = timestamp();
         let self_id = self.id();
         let pull_responses = {

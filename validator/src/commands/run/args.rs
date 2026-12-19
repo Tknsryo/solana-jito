@@ -220,6 +220,16 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             ),
     )
     .arg(
+        Arg::with_name("gossip_no_relay")
+            .long("gossip-no-relay")
+            .takes_value(false)
+            .help(
+                "Reduce gossip egress bandwidth by skipping outgoing PullResponses and only \
+                 pushing this node's own CRDS entries (still replies to Ping with Pong and \
+                 pulls full cluster state)",
+            ),
+    )
+    .arg(
         Arg::with_name("restricted_repair_only_mode")
             .long("restricted-repair-only-mode")
             .takes_value(false)

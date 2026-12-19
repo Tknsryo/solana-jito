@@ -650,6 +650,7 @@ pub fn execute(
         pubsub_config: run_args.pub_sub_config,
         voting_disabled,
         replay_only,
+        gossip_no_relay: matches.is_present("gossip_no_relay"),
         wait_for_supermajority: value_t!(matches, "wait_for_supermajority", Slot).ok(),
         known_validators: run_args.known_validators,
         repair_validators,
