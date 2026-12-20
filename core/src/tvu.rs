@@ -154,6 +154,7 @@ pub struct TvuConfig {
     pub repair_xdp_sender: Option<PinnedXdpSender>,
     pub(crate) replay_arena: Option<Arena>,
     pub disable_retransmit: bool,
+    pub shred_shm_path: Option<std::path::PathBuf>,
 }
 
 impl Default for TvuConfig {
@@ -172,6 +173,7 @@ impl Default for TvuConfig {
             repair_xdp_sender: None,
             replay_arena: None,
             disable_retransmit: false,
+            shred_shm_path: None,
         }
     }
 }
@@ -398,6 +400,7 @@ impl Tvu {
             cluster_info.clone(),
             outstanding_repair_requests.clone(),
             turbine_mode,
+            tvu_config.shred_shm_path,
             exit.clone(),
         );
 

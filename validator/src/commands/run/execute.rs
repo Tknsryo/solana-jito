@@ -651,6 +651,7 @@ pub fn execute(
         voting_disabled,
         replay_only,
         gossip_no_relay: matches.is_present("gossip_no_relay"),
+        shred_shm_path: matches.value_of("shred_shm_path").map(PathBuf::from),
         wait_for_supermajority: value_t!(matches, "wait_for_supermajority", Slot).ok(),
         known_validators: run_args.known_validators,
         repair_validators,

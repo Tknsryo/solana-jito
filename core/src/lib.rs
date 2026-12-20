@@ -42,6 +42,8 @@ pub mod sample_performance_service;
 #[cfg(unix)]
 mod scheduler_bindings_server;
 mod shred_fetch_stage;
+#[cfg(unix)]
+pub mod shred_shm_receiver;
 pub mod sigverify;
 pub mod sigverify_stage;
 pub mod snapshot_packager_service;

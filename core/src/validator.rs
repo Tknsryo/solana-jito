@@ -345,6 +345,7 @@ pub struct ValidatorConfig {
     pub voting_disabled: bool,
     pub replay_only: bool,
     pub gossip_no_relay: bool,
+    pub shred_shm_path: Option<PathBuf>,
     pub account_paths: Vec<PathBuf>,
     pub rpc_config: JsonRpcConfig,
     /// Specifies which plugins to start up with
@@ -446,6 +447,7 @@ impl ValidatorConfig {
             voting_disabled: false,
             replay_only: false,
             gossip_no_relay: false,
+            shred_shm_path: None,
             blockstore_cleanup_strategy: BlockstoreCleanupStrategy::None,
             blockstore_options: BlockstoreOptions::default_for_tests(),
             account_paths: Vec::new(),
@@ -1873,6 +1875,7 @@ impl Validator {
                 repair_xdp_sender,
                 replay_arena,
                 disable_retransmit: config.replay_only,
+                shred_shm_path: config.shred_shm_path.clone(),
             },
             &max_slots,
             block_metadata_notifier,

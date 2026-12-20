@@ -164,6 +164,7 @@ impl ShredFetchStage {
         receiver_name: &'static str,
         ingress: ShredIngress,
         turbine_mode: TurbineMode,
+        shred_shm_path: Option<std::path::PathBuf>,
     ) -> (Vec<JoinHandle<()>>, JoinHandle<()>) {
         let sharable_banks = bank_forks.read().unwrap().sharable_banks();
         let channel_size = match &ingress {
@@ -172,7 +173,7 @@ impl ShredFetchStage {
         };
         let (packet_sender, packet_receiver) = EvictingSender::new_bounded(channel_size);
         let receiver_stats = Arc::new(StreamerReceiveStats::new(receiver_name));
-        let streamers = sockets
+        let mut streamers: Vec<JoinHandle<()>> = sockets
             .into_iter()
             .enumerate()
             .map(|(i, socket)| {
@@ -187,6 +188,17 @@ impl ShredFetchStage {
                 )
             })
             .collect();
+        #[cfg(unix)]
+        if let Some(shm_path) = shred_shm_path {
+            streamers.push(crate::shred_shm_receiver::spawn_shred_shm_receiver(
+                shm_path,
+                packet_sender.clone(),
+                receiver_stats.clone(),
+                exit.clone(),
+            ));
+        }
+        #[cfg(not(unix))]
+        let _ = shred_shm_path;
         let modifier_hdl = Builder::new()
             .name(modifier_thread_name.to_string())
             .spawn(move || {
@@ -215,6 +227,7 @@ impl ShredFetchStage {
         cluster_info: Arc<ClusterInfo>,
         outstanding_repair_requests: Arc<RwLock<OutstandingShredRepairs>>,
         turbine_mode: TurbineMode,
+        shred_shm_path: Option<std::path::PathBuf>,
         exit: Arc<AtomicBool>,
     ) -> Self {
         let repair_context = RepairContext {
@@ -235,6 +248,7 @@ impl ShredFetchStage {
             "shred_fetch_receiver",
             ShredIngress::Turbine,
             turbine_mode.clone(),
+            shred_shm_path,
         );
 
         let (repair_receiver, repair_handler) = Self::packet_modifier(
@@ -249,6 +263,7 @@ impl ShredFetchStage {
             "shred_fetch_repair_receiver",
             ShredIngress::Repair(repair_context),
             turbine_mode.clone(),
+            None,
         );
 
         tvu_threads.extend(repair_receiver);

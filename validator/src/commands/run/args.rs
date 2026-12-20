@@ -230,6 +230,16 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             ),
     )
     .arg(
+        Arg::with_name("shred_shm_path")
+            .long("shred-shm-path")
+            .value_name("PATH")
+            .takes_value(true)
+            .help(
+                "Path to a shared-memory shred ring buffer (e.g. /dev/shm/shred_ring) for \
+                 zero-syscall shred ingestion from a co-located shredstream-proxy",
+            ),
+    )
+    .arg(
         Arg::with_name("restricted_repair_only_mode")
             .long("restricted-repair-only-mode")
             .takes_value(false)
