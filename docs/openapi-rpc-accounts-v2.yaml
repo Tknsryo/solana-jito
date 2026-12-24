@@ -1,0 +1,402 @@
+openapi: 3.1.0
+info:
+  title: Solana Account RPC V2
+  version: 1.0.0
+  description: |
+    JSON-RPC 2.0 methods for reading one or more accounts from an exact slot.
+
+    The requested slot must still be retained as a Bank in the node's
+    `BankForks`. Ledger or BigTable history alone does not make historical
+    account state available. Both methods require the validator to run with
+    `--full-rpc-api`.
+servers:
+  - url: http://127.0.0.1:8899
+    description: Local validator RPC endpoint
+
+paths:
+  /:
+    post:
+      operationId: accountInfoV2JsonRpc
+      summary: Call getAccountInfoV2 or getMultipleAccountsV2
+      description: |
+        The JSON-RPC method is selected by the `method` property in the request
+        body. JSON-RPC success and error responses are normally returned with
+        HTTP status 200.
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              oneOf:
+                - $ref: '#/components/schemas/GetAccountInfoV2Request'
+                - $ref: '#/components/schemas/GetMultipleAccountsV2Request'
+              discriminator:
+                propertyName: method
+                mapping:
+                  getAccountInfoV2: '#/components/schemas/GetAccountInfoV2Request'
+                  getMultipleAccountsV2: '#/components/schemas/GetMultipleAccountsV2Request'
+            examples:
+              getAccountInfoV2:
+                summary: Read one account at slot 123456
+                value:
+                  jsonrpc: '2.0'
+                  id: 1
+                  method: getAccountInfoV2
+                  params:
+                    - '11111111111111111111111111111111'
+                    - slot: 123456
+                      encoding: base64
+              getMultipleAccountsV2:
+                summary: Read multiple accounts at slot 123456
+                value:
+                  jsonrpc: '2.0'
+                  id: 1
+                  method: getMultipleAccountsV2
+                  params:
+                    - - '11111111111111111111111111111111'
+                      - Vote111111111111111111111111111111111111111
+                    - slot: 123456
+                      encoding: base64
+                      dataSlice:
+                        offset: 0
+                        length: 128
+      responses:
+        '200':
+          description: JSON-RPC success or error response
+          content:
+            application/json:
+              schema:
+                oneOf:
+                  - $ref: '#/components/schemas/GetAccountInfoV2Response'
+                  - $ref: '#/components/schemas/GetMultipleAccountsV2Response'
+                  - $ref: '#/components/schemas/JsonRpcErrorResponse'
+              examples:
+                singleAccount:
+                  summary: Single-account success
+                  value:
+                    jsonrpc: '2.0'
+                    id: 1
+                    result:
+                      context:
+                        slot: 123456
+                        apiVersion: 4.5.1
+                      value:
+                        lamports: 2039280
+                        data:
+                          - AQIDBA==
+                          - base64
+                        owner: '11111111111111111111111111111111'
+                        executable: false
+                        rentEpoch: 18446744073709551615
+                        space: 4
+                multipleAccounts:
+                  summary: Multiple-account success with one missing account
+                  value:
+                    jsonrpc: '2.0'
+                    id: 1
+                    result:
+                      context:
+                        slot: 123456
+                      value:
+                        - lamports: 2039280
+                          data:
+                            - AQIDBA==
+                            - base64
+                          owner: '11111111111111111111111111111111'
+                          executable: false
+                          rentEpoch: 0
+                          space: 4
+                        - null
+                slotBankNotAvailable:
+                  summary: Requested slot is not retained in BankForks
+                  value:
+                    jsonrpc: '2.0'
+                    id: 1
+                    error:
+                      code: -32022
+                      message: Bank for slot 123456 is not available on this node
+                      data:
+                        slot: 123456
+
+components:
+  schemas:
+    JsonRpcId:
+      description: Client-provided identifier echoed in the response.
+      oneOf:
+        - type: integer
+        - type: string
+
+    AccountPubkey:
+      type: string
+      description: Base58-encoded Solana account public key.
+      pattern: '^[1-9A-HJ-NP-Za-km-z]{32,44}$'
+      examples:
+        - '11111111111111111111111111111111'
+
+    UiAccountEncoding:
+      type: string
+      enum:
+        - binary
+        - base58
+        - base64
+        - jsonParsed
+        - base64+zstd
+
+    UiDataSliceConfig:
+      type: object
+      additionalProperties: false
+      required:
+        - offset
+        - length
+      properties:
+        offset:
+          type: integer
+          minimum: 0
+          description: Byte offset at which returned account data begins.
+        length:
+          type: integer
+          minimum: 0
+          description: Maximum number of account-data bytes to return.
+
+    RpcAccountInfoConfigV2:
+      type: object
+      additionalProperties: false
+      required:
+        - slot
+      properties:
+        slot:
+          type: integer
+          minimum: 0
+          description: Exact Bank slot from which account state is read.
+        encoding:
+          $ref: '#/components/schemas/UiAccountEncoding'
+        dataSlice:
+          $ref: '#/components/schemas/UiDataSliceConfig'
+
+    GetAccountInfoV2Request:
+      type: object
+      additionalProperties: false
+      required:
+        - jsonrpc
+        - id
+        - method
+        - params
+      properties:
+        jsonrpc:
+          type: string
+          const: '2.0'
+        id:
+          $ref: '#/components/schemas/JsonRpcId'
+        method:
+          type: string
+          const: getAccountInfoV2
+        params:
+          type: array
+          minItems: 2
+          maxItems: 2
+          prefixItems:
+            - $ref: '#/components/schemas/AccountPubkey'
+            - $ref: '#/components/schemas/RpcAccountInfoConfigV2'
+
+    GetMultipleAccountsV2Request:
+      type: object
+      additionalProperties: false
+      required:
+        - jsonrpc
+        - id
+        - method
+        - params
+      properties:
+        jsonrpc:
+          type: string
+          const: '2.0'
+        id:
+          $ref: '#/components/schemas/JsonRpcId'
+        method:
+          type: string
+          const: getMultipleAccountsV2
+        params:
+          type: array
+          minItems: 2
+          maxItems: 2
+          prefixItems:
+            - type: array
+              description: |
+                Account public keys. The server enforces its configured
+                `max_multiple_accounts` limit.
+              items:
+                $ref: '#/components/schemas/AccountPubkey'
+            - $ref: '#/components/schemas/RpcAccountInfoConfigV2'
+
+    RpcResponseContext:
+      type: object
+      additionalProperties: false
+      required:
+        - slot
+      properties:
+        slot:
+          type: integer
+          minimum: 0
+          description: The exact slot used to read the account state.
+        apiVersion:
+          type: string
+          description: Node RPC API version, when supplied by the server.
+
+    ParsedAccountData:
+      type: object
+      additionalProperties: false
+      required:
+        - program
+        - parsed
+        - space
+      properties:
+        program:
+          type: string
+        parsed:
+          description: Program-specific parsed account data.
+        space:
+          type: integer
+          minimum: 0
+
+    EncodedAccountData:
+      type: array
+      minItems: 2
+      maxItems: 2
+      prefixItems:
+        - type: string
+          description: Encoded account bytes.
+        - $ref: '#/components/schemas/UiAccountEncoding'
+
+    UiAccountData:
+      description: Encoded, legacy binary, or program-parsed account data.
+      oneOf:
+        - type: string
+          description: Legacy base58-encoded binary data.
+        - $ref: '#/components/schemas/EncodedAccountData'
+        - $ref: '#/components/schemas/ParsedAccountData'
+
+    UiAccount:
+      type: object
+      additionalProperties: false
+      required:
+        - lamports
+        - data
+        - owner
+        - executable
+        - rentEpoch
+      properties:
+        lamports:
+          type: integer
+          minimum: 0
+        data:
+          $ref: '#/components/schemas/UiAccountData'
+        owner:
+          $ref: '#/components/schemas/AccountPubkey'
+        executable:
+          type: boolean
+        rentEpoch:
+          type: integer
+          minimum: 0
+        space:
+          oneOf:
+            - type: integer
+              minimum: 0
+            - type: 'null'
+
+    NullableUiAccount:
+      oneOf:
+        - $ref: '#/components/schemas/UiAccount'
+        - type: 'null'
+
+    AccountInfoV2Result:
+      type: object
+      additionalProperties: false
+      required:
+        - context
+        - value
+      properties:
+        context:
+          $ref: '#/components/schemas/RpcResponseContext'
+        value:
+          $ref: '#/components/schemas/NullableUiAccount'
+
+    MultipleAccountsV2Result:
+      type: object
+      additionalProperties: false
+      required:
+        - context
+        - value
+      properties:
+        context:
+          $ref: '#/components/schemas/RpcResponseContext'
+        value:
+          type: array
+          items:
+            $ref: '#/components/schemas/NullableUiAccount'
+
+    GetAccountInfoV2Response:
+      type: object
+      additionalProperties: false
+      required:
+        - jsonrpc
+        - id
+        - result
+      properties:
+        jsonrpc:
+          type: string
+          const: '2.0'
+        id:
+          $ref: '#/components/schemas/JsonRpcId'
+        result:
+          $ref: '#/components/schemas/AccountInfoV2Result'
+
+    GetMultipleAccountsV2Response:
+      type: object
+      additionalProperties: false
+      required:
+        - jsonrpc
+        - id
+        - result
+      properties:
+        jsonrpc:
+          type: string
+          const: '2.0'
+        id:
+          $ref: '#/components/schemas/JsonRpcId'
+        result:
+          $ref: '#/components/schemas/MultipleAccountsV2Result'
+
+    JsonRpcError:
+      type: object
+      additionalProperties: false
+      required:
+        - code
+        - message
+      properties:
+        code:
+          type: integer
+          description: |
+            `-32022` means the requested Bank is unavailable. Standard
+            JSON-RPC errors such as `-32602` indicate invalid parameters.
+        message:
+          type: string
+        data:
+          description: Optional structured error details.
+
+    JsonRpcErrorResponse:
+      type: object
+      additionalProperties: false
+      required:
+        - jsonrpc
+        - id
+        - error
+      properties:
+        jsonrpc:
+          type: string
+          const: '2.0'
+        id:
+          oneOf:
+            - $ref: '#/components/schemas/JsonRpcId'
+            - type: 'null'
+        error:
+          $ref: '#/components/schemas/JsonRpcError'

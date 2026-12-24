@@ -142,6 +142,7 @@ mod transaction {
 
 pub mod account_resolver;
 mod bundles;
+pub mod rpc_accounts_v2;
 
 type RpcCustomResult<T> = std::result::Result<T, RpcCustomError>;
 
