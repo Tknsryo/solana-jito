@@ -377,12 +377,13 @@ impl SwitchBlockLock {
 }
 
 const HOT_DATA_SHRED_CACHE_MAX_SLOTS: usize = 32;
+type HotSlotShreds = HashMap<u64, Arc<[u8]>>;
 
 /// In-memory sliding-window cache of recently inserted `BlockLocation::Original` data shreds.
 /// Allows online replay (`get_slot_data_in_block`) to bypass RocksDB reads completely for hot slots.
 pub(crate) struct HotDataShredCache {
     enabled: AtomicBool,
-    slots: RwLock<BTreeMap<Slot, HashMap<u64, Arc<[u8]>>>>,
+    slots: RwLock<BTreeMap<Slot, HotSlotShreds>>,
 }
 
 impl Default for HotDataShredCache {
@@ -402,12 +403,31 @@ impl HotDataShredCache {
         }
     }
 
-    fn insert(&self, slot: Slot, index: u64, shred: &[u8]) {
+    fn insert_batch<'a, I>(&self, shreds: I)
+    where
+        I: IntoIterator<Item = (Slot, u64, &'a [u8])>,
+    {
         if !self.enabled.load(Ordering::Relaxed) {
             return;
         }
+        let mut iter = shreds.into_iter().peekable();
+        if iter.peek().is_none() {
+            return;
+        }
         let mut slots = self.slots.write().unwrap();
-        slots.entry(slot).or_default().insert(index, Arc::from(shred));
+        for (slot, index, shred) in iter {
+            if slots.len() >= HOT_DATA_SHRED_CACHE_MAX_SLOTS
+                && slots
+                    .first_key_value()
+                    .is_some_and(|(&oldest_slot, _)| slot < oldest_slot)
+            {
+                continue;
+            }
+            slots
+                .entry(slot)
+                .or_default()
+                .insert(index, Arc::from(shred));
+        }
         while slots.len() > HOT_DATA_SHRED_CACHE_MAX_SLOTS {
             let _ = slots.pop_first();
         }
@@ -439,7 +459,7 @@ impl HotDataShredCache {
     }
 
     pub(crate) fn invalidate_range(&self, from_slot: Slot, to_slot: Slot) {
-        if !self.enabled.load(Ordering::Relaxed) {
+        if !self.enabled.load(Ordering::Relaxed) || from_slot > to_slot {
             return;
         }
         let mut slots = self.slots.write().unwrap();
@@ -2511,6 +2531,21 @@ impl Blockstore {
         start.stop();
         metrics.write_batch_elapsed_us += start.as_us();
 
+        // Populate hot data-shred cache only after the RocksDB batch commits.
+        self.hot_data_shred_cache.insert_batch(
+            shred_insertion_tracker
+                .just_inserted_shreds
+                .iter()
+                .filter_map(|(&(location, shred_id), shred)| {
+                    if !matches!(location, BlockLocation::Original) {
+                        return None;
+                    }
+                    let (slot, index, shred_type) = shred_id.unpack();
+                    (shred_type == ShredType::Data)
+                        .then(|| (slot, u64::from(index), shred.payload().as_ref()))
+                }),
+        );
+
         if chaining_effects.slot_meta_topology_changed {
             self.advance_slot_meta_topology_generation();
         }
@@ -4034,7 +4069,6 @@ impl Blockstore {
             BlockLocation::Original => {
                 self.data_shred_cf
                     .put_bytes_in_batch(write_batch, (slot, index), shred);
-                self.hot_data_shred_cache.insert(slot, index, shred);
             }
             BlockLocation::Alternate { block_id } => {
                 self.alt_data_shred_cf.put_bytes_in_batch(

@@ -1409,7 +1409,11 @@ impl ClusterInfo {
             self.gossip
                 .new_push_messages(&self_id, timestamp(), stakes, |value| {
                     (!no_relay || value.pubkey() == self_id)
-                        && should_retain_crds_value(value, stakes, GossipFilterDirection::EgressPush)
+                        && should_retain_crds_value(
+                            value,
+                            stakes,
+                            GossipFilterDirection::EgressPush,
+                        )
                 })
         };
         self.stats
@@ -1780,6 +1784,9 @@ impl ClusterInfo {
         mut requests: Vec<PullRequest>,
         stakes: &HashMap<Pubkey, u64>,
     ) -> BytesPacketBatch {
+        if self.gossip_no_relay.load(Ordering::Relaxed) {
+            return BytesPacketBatch::new();
+        }
         let output_size_limit =
             self.update_data_budget(stakes.len()) / PULL_RESPONSE_MIN_SERIALIZED_SIZE;
         let mut packet_batch = BytesPacketBatch::with_capacity(64);
@@ -1788,9 +1795,6 @@ impl ClusterInfo {
             let now = Instant::now();
             self.check_pull_request(now, &mut rng, &mut packet_batch)
         });
-        if self.gossip_no_relay.load(Ordering::Relaxed) {
-            return packet_batch;
-        }
         let now = timestamp();
         let self_id = self.id();
         let pull_responses = {

@@ -167,6 +167,7 @@ impl Blockstore {
             return Err(BlockstoreError::SlotUnavailable);
         };
         let mut write_batch = self.get_write_batch();
+        self.hot_data_shred_cache.invalidate_range(slot, slot);
 
         self.purge_range(
             &mut write_batch,
@@ -202,6 +203,7 @@ impl Blockstore {
         self.write_batch(write_batch).inspect_err(|e| {
             error!("Error: {e:?} while submitting write batch for slot {slot:?}")
         })?;
+        self.hot_data_shred_cache.invalidate_range(slot, slot);
 
         self.advance_slot_meta_topology_generation();
 
@@ -249,6 +251,8 @@ impl Blockstore {
                  to_slot {to_slot}"
             )
         })?;
+        self.hot_data_shred_cache
+            .invalidate_range(from_slot, to_slot);
         self.advance_slot_meta_topology_generation();
         write_timer.stop();
 

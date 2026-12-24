@@ -198,7 +198,9 @@ impl ShredFetchStage {
             ));
         }
         #[cfg(not(unix))]
-        let _ = shred_shm_path;
+        if shred_shm_path.is_some() {
+            warn!("--shred-shm-path is only supported on Unix platforms; ignoring");
+        }
         let modifier_hdl = Builder::new()
             .name(modifier_thread_name.to_string())
             .spawn(move || {

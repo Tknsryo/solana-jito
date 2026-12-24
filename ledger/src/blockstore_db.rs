@@ -438,10 +438,16 @@ impl Rocks {
             self.column_options.rocks_perf_sample_interval,
             &self.write_batch_perf_status,
         );
+        thread_local! {
+            static NO_WAL_WRITE_OPTIONS: rocksdb::WriteOptions = {
+                let mut write_opts = rocksdb::WriteOptions::default();
+                write_opts.disable_wal(true);
+                write_opts
+            };
+        }
         let result = if self.disable_wal.load(Ordering::Relaxed) {
-            let mut write_opts = rocksdb::WriteOptions::default();
-            write_opts.disable_wal(true);
-            self.db.write_opt(&mut batch.write_batch, &write_opts)
+            NO_WAL_WRITE_OPTIONS
+                .with(|write_opts| self.db.write_opt(&mut batch.write_batch, write_opts))
         } else {
             self.db.write(&mut batch.write_batch)
         };

@@ -8629,3 +8629,57 @@ fn test_connectivity_does_not_propagate_through_incomplete_slot() {
     assert!(!blockstore.meta(60).unwrap().unwrap().is_connected());
     assert!(!blockstore.meta(70).unwrap().unwrap().is_connected());
 }
+
+#[test]
+fn test_hot_data_shred_cache_invalidation_and_eviction() {
+    let ledger_path = get_tmp_ledger_path_auto_delete!();
+    let blockstore = Blockstore::open(ledger_path.path()).unwrap();
+    blockstore.set_hot_data_shred_cache_enabled(true);
+
+    // Insert a slot and verify hot cache serves it.
+    let (shreds_slot_5, entries_slot_5) = make_slot_entries(5, 4, 4);
+    let data_count = shreds_slot_5.iter().filter(|s| s.is_data()).count();
+    assert!(data_count > 0);
+    blockstore.insert_shreds(shreds_slot_5, true).unwrap();
+    assert!(blockstore.hot_data_shred_cache.get(5, 0).is_some());
+    assert_eq!(blockstore.get_slot_entries(5, 0).unwrap(), entries_slot_5);
+
+    // clear_unconfirmed_slot must invalidate the hot cache so stale duplicate shreds are never served.
+    blockstore.clear_unconfirmed_slot(5);
+    assert!(blockstore.hot_data_shred_cache.get(5, 0).is_none());
+    assert!(blockstore.get_data_shred(5, 0).unwrap().is_none());
+
+    // purge_slots must also invalidate the hot cache.
+    let (shreds_slot_6, _) = make_slot_entries(6, 5, 2);
+    blockstore.insert_shreds(shreds_slot_6, true).unwrap();
+    assert!(blockstore.hot_data_shred_cache.get(6, 0).is_some());
+    blockstore.purge_slots(6, 6, PurgeType::Exact).unwrap();
+    assert!(blockstore.hot_data_shred_cache.get(6, 0).is_none());
+
+    // Sliding window keeps the newest HOT_DATA_SHRED_CACHE_MAX_SLOTS slots and ignores ancient slots.
+    let base_slot = 100u64;
+    let total_slots = (HOT_DATA_SHRED_CACHE_MAX_SLOTS as u64) + 4;
+    for offset in 0..total_slots {
+        let slot = base_slot + offset;
+        let (shreds, _) = make_slot_entries(slot, slot - 1, 1);
+        blockstore.insert_shreds(shreds, true).unwrap();
+    }
+    assert!(blockstore.hot_data_shred_cache.get(base_slot, 0).is_none());
+    assert!(
+        blockstore
+            .hot_data_shred_cache
+            .get(base_slot + total_slots - 1, 0)
+            .is_some()
+    );
+
+    // Inserting an ancient slot below the current window must not evict hot slots.
+    let (old_shreds, _) = make_slot_entries(10, 9, 1);
+    blockstore.insert_shreds(old_shreds, true).unwrap();
+    assert!(blockstore.hot_data_shred_cache.get(10, 0).is_none());
+    assert!(
+        blockstore
+            .hot_data_shred_cache
+            .get(base_slot + total_slots - 1, 0)
+            .is_some()
+    );
+}
